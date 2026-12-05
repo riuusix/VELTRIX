@@ -1,0 +1,24 @@
+# OPTIONAL: Enable ONLY when running Telegram in long-polling mode (no public HTTPS webhook).
+# NEVER enable this service at the same time as Telegram Webhook mode with the same bot token.
+[Unit]
+Description=VELTRIX Telegram Bot (Long-Polling Fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=veltrix
+Group=veltrix
+WorkingDirectory=/opt/veltrix/backend
+EnvironmentFile=/etc/veltrix/backend.env
+ExecStart=/opt/veltrix/backend/.venv/bin/python -m app.telegram_bot
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

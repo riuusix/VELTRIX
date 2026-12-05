@@ -1,0 +1,22 @@
+[Unit]
+Description=VELTRIX Go Market Data Collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=veltrix
+Group=veltrix
+WorkingDirectory=/opt/veltrix/collector-go
+EnvironmentFile=/etc/veltrix/backend.env
+ExecStart=/opt/veltrix/collector-go/collector
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
