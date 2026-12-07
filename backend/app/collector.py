@@ -185,6 +185,87 @@ def collect_once(
             return CollectionResult(run_id, provider.source, "failed", 0, 0, error_msg)
 
 
+def ingest_market_quote(
+    repo: MarketRepository,
+    quote: MarketQuote,
+    *,
+    source: str = "coingecko",
+    run_hourly_aggregation: bool = True,
+    min_hourly_samples: int = DEFAULT_MIN_HOURLY_SAMPLES,
+) -> CollectionResult:
+    """Menyimpan satu snapshot tervalidasi dari cloud collector dengan advisory lock & idempotensi."""
+    lock_key = f"veltrix_collector_{source}"
+    lock_ctx = (
+        repo.advisory_lock(lock_key)
+        if hasattr(repo, "advisory_lock")
+        else nullcontext(True)
+    )
+
+    with lock_ctx as locked:
+        if not locked:
+            msg = f"Siklus collector '{source}' dilewati karena proses lain sedang berjalan."
+            logger.warning(msg)
+            return CollectionResult(0, source, "skipped_overlap", 0, 0, msg)
+
+        started_at = datetime.now(timezone.utc)
+        run_id = repo.start_collector_run(source, started_at)
+        saved = 0
+        candles_agg = 0
+
+        try:
+            assets = repo.list_assets(active_only=True, provider=source)
+            asset = next(
+                (a for a in assets if a["provider_asset_id"] == quote.provider_asset_id),
+                None,
+            )
+            if not asset:
+                raise ValueError(
+                    f"Aset aktif '{quote.provider_asset_id}' untuk provider '{source}' tidak ditemukan."
+                )
+
+            bucket_at = truncate_to_minute_utc(quote.observed_at or quote.fetched_at)
+            repo.upsert_market_price(
+                asset_id=int(asset["id"]),
+                source=source,
+                bucket_at=bucket_at,
+                price_usd=quote.price_usd,
+                price_idr=quote.price_idr,
+                volume_24h_usd=quote.volume_24h_usd,
+                market_cap_usd=quote.market_cap_usd,
+                fetched_at=quote.fetched_at,
+            )
+            saved = 1
+
+            if run_hourly_aggregation and hasattr(repo, "aggregate_hourly_candles"):
+                candles_agg = repo.aggregate_hourly_candles(
+                    asset_id=int(asset["id"]),
+                    source=source,
+                    min_samples=min_hourly_samples,
+                )
+
+            finished_at = max(started_at, datetime.now(timezone.utc))
+            repo.finish_collector_run(
+                run_id,
+                status="success",
+                finished_at=finished_at,
+                records_saved=saved,
+                error_message=None,
+            )
+            return CollectionResult(run_id, source, "success", saved, candles_agg, None)
+        except Exception as exc:
+            finished_at = max(started_at, datetime.now(timezone.utc))
+            error_msg = str(exc)[:1000]
+            repo.finish_collector_run(
+                run_id,
+                status="failed",
+                finished_at=finished_at,
+                records_saved=saved,
+                error_message=error_msg,
+            )
+            logger.error("Cloud collector run #%s gagal: %s", run_id, error_msg)
+            return CollectionResult(run_id, source, "failed", saved, candles_agg, error_msg)
+
+
 def run_forever(
     interval_seconds: int,
     repo: MarketRepository,

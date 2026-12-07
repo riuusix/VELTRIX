@@ -2,19 +2,26 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Iterator
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import hmac
 import logging
+import math
 import threading
 import time
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, field_validator
 
 from app.analysis import analyze_market
+from app.collector import ingest_market_quote
 from app.config import get_settings
 from app.currency import CurrencyRateService, FrankfurterRateProvider
 from app.db import DatabaseNotConfiguredError, MarketRepository
 from app.ml import DEFAULT_ARTIFACTS_DIR, list_model_manifests, predict_all_horizons
+from app.providers.coingecko import MarketQuote
 from app.readiness import assess_data_quality, assess_ml_readiness, build_prediction_monitoring
 from app.telegram_bot import ActiveRequestRegistry, TelegramAPIError, TelegramBotClient, TelegramCommandHandler
 
@@ -98,8 +105,12 @@ async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSON
     return JSONResponse(status_code=500, content={"detail": "Internal server error."})
 
 
-def get_repo() -> MarketRepository:
-    return MarketRepository(settings.database_url)
+def get_repo() -> Iterator[MarketRepository]:
+    repo = MarketRepository(settings.database_url, reuse_connection=True)
+    try:
+        yield repo
+    finally:
+        repo.close()
 
 
 _currency_service = CurrencyRateService(
@@ -528,3 +539,101 @@ async def telegram_webhook(
         timeout_seconds=settings.telegram_request_timeout_seconds,
     )
     return {"ok": True, **result}
+
+
+class CollectorSnapshotPayload(BaseModel):
+    provider: str = "coingecko"
+    provider_asset_id: str = "the-open-network"
+    price_usd: float
+    price_idr: float | None = None
+    volume_24h_usd: float | None = None
+    market_cap_usd: float | None = None
+    observed_at: datetime | None = None
+    fetched_at: datetime | None = None
+
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, v: str) -> str:
+        if v.strip().lower() != "coingecko":
+            raise ValueError("Hanya provider 'coingecko' yang didukung.")
+        return "coingecko"
+
+    @field_validator("provider_asset_id")
+    @classmethod
+    def _validate_asset_id(cls, v: str) -> str:
+        if v.strip() != "the-open-network":
+            raise ValueError("Hanya identitas native GRAM ('the-open-network') yang diizinkan.")
+        return "the-open-network"
+
+    @field_validator("price_usd")
+    @classmethod
+    def _validate_price_usd(cls, v: float) -> float:
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("price_usd harus finite dan > 0.")
+        return v
+
+    @field_validator("price_idr", "volume_24h_usd", "market_cap_usd")
+    @classmethod
+    def _validate_optional_non_negative(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
+        if not math.isfinite(v) or v < 0:
+            raise ValueError("Nilai numerik opsional harus finite dan >= 0.")
+        return v
+
+
+def _to_decimal(val: float | None) -> Decimal | None:
+    if val is None:
+        return None
+    try:
+        return Decimal(str(val))
+    except InvalidOperation as exc:
+        raise HTTPException(status_code=422, detail="Nilai desimal tidak valid.") from exc
+
+
+@app.post("/api/internal/collect")
+def ingest_cloud_collector_snapshot(
+    payload: CollectorSnapshotPayload,
+    x_collector_secret: str | None = Header(default=None),
+    repo: MarketRepository = Depends(get_repo),
+) -> dict:
+    if not settings.collector_cron_secret:
+        raise HTTPException(status_code=503, detail="Cloud collector ingestion belum dikonfigurasi.")
+    if not x_collector_secret or not hmac.compare_digest(
+        x_collector_secret, settings.collector_cron_secret
+    ):
+        raise HTTPException(status_code=403, detail="Invalid collector secret.")
+
+    now_utc = datetime.now(timezone.utc)
+    fetched = (payload.fetched_at or now_utc).astimezone(timezone.utc)
+    observed = payload.observed_at.astimezone(timezone.utc) if payload.observed_at else None
+
+    quote = MarketQuote(
+        provider=payload.provider,
+        provider_asset_id=payload.provider_asset_id,
+        price_usd=_to_decimal(payload.price_usd) or Decimal("0"),
+        price_idr=_to_decimal(payload.price_idr),
+        volume_24h_usd=_to_decimal(payload.volume_24h_usd),
+        market_cap_usd=_to_decimal(payload.market_cap_usd),
+        observed_at=observed,
+        fetched_at=fetched,
+    )
+    try:
+        result = ingest_market_quote(repo, quote, source=payload.provider)
+    except DatabaseNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception:
+        logger.exception("Gagal memproses cloud collector snapshot.")
+        raise HTTPException(status_code=500, detail="Collector ingestion failed.")
+
+    if result.status == "failed":
+        raise HTTPException(status_code=502, detail="Collector persistence failed.")
+
+    return {
+        "ok": True,
+        "run_id": result.run_id,
+        "source": result.source,
+        "status": result.status,
+        "records_saved": result.records_saved,
+        "candles_aggregated": result.candles_aggregated,
+    }

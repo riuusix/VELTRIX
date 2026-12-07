@@ -27,6 +27,7 @@ class Settings:
     telegram_alert_price_change_pct: float
     telegram_alert_cooldown_seconds: int
     telegram_request_timeout_seconds: float
+    collector_cron_secret: str | None
 
 
 def get_settings() -> Settings:
@@ -71,4 +72,5 @@ def get_settings() -> Settings:
         telegram_request_timeout_seconds=max(
             1.0, float(os.getenv("TELEGRAM_REQUEST_TIMEOUT_SECONDS", "20"))
         ),
+        collector_cron_secret=os.getenv("COLLECTOR_CRON_SECRET", "").strip() or None,
     )

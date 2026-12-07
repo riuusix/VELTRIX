@@ -119,3 +119,72 @@ def test_rate_limiter_enforces_limit_and_resets_window(monkeypatch):
         assert client.get("/health").status_code == 200
     finally:
         app.dependency_overrides.clear()
+
+
+def test_market_repository_per_request_connection_reuse_and_cleanup(monkeypatch):
+    from app.db import MarketRepository
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            self.sql = sql
+
+        def fetchone(self):
+            return {"ok": 1}
+
+    class _FakeConn:
+        def __init__(self):
+            self.closed = False
+            self.commits = 0
+            self.rollbacks = 0
+
+        def cursor(self):
+            return _FakeCursor()
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            self.rollbacks += 1
+
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+            return False
+
+    opened: list[_FakeConn] = []
+
+    def _fake_connect(*args, **kwargs):
+        assert kwargs.get("prepare_threshold") is None
+        conn = _FakeConn()
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr("app.db.psycopg.connect", _fake_connect)
+
+    # Mode reuse_connection=True (FastAPI per-request): 4 queries share 1 connection & commit each
+    repo = MarketRepository("postgresql://unused", reuse_connection=True)
+    for _ in range(4):
+        assert repo.ping() is True
+    assert len(opened) == 1
+    assert opened[0].commits == 4
+    assert opened[0].closed is False
+    repo.close()
+    assert opened[0].closed is True
+
+    # Mode default (reuse_connection=False): setiap query membuka & menutup koneksi sendiri
+    repo_default = MarketRepository("postgresql://unused")
+    assert repo_default.ping() is True
+    assert repo_default.ping() is True
+    assert len(opened) == 3
+    assert opened[1].closed is True and opened[2].closed is True

@@ -1,0 +1,16 @@
+name = "veltrix-collector-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[triggers]
+# 5-minute UTC schedule (288 invocations/day, 8,640/30-day month — well within Cloudflare Free 100k/day & CoinGecko Demo 10k/mo).
+crons = ["*/5 * * * *"]
+
+[vars]
+COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3"
+PROVIDER_ASSET_ID = "the-open-network"
+
+# Configure secrets via `wrangler secret put` (NEVER commit values here):
+# - VELTRIX_API_URL        (e.g. https://veltrix-backend-weld.vercel.app)
+# - COLLECTOR_CRON_SECRET  (must match backend COLLECTOR_CRON_SECRET)
+# - COINGECKO_API_KEY      (optional Demo API key)

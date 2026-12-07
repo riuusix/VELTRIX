@@ -16,22 +16,51 @@ class DatabaseNotConfiguredError(RuntimeError):
 class MarketRepository:
     """Repository SQL tipis untuk 4 tabel utama pada schema gram_market."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, *, reuse_connection: bool = False) -> None:
         self.database_url = database_url
+        self._reuse_connection = reuse_connection
+        self._conn: psycopg.Connection[dict[str, Any]] | None = None
 
-    @contextmanager
-    def _connect(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
+    def _open_connection(self) -> psycopg.Connection[dict[str, Any]]:
         if not self.database_url:
             raise DatabaseNotConfiguredError(
                 "DATABASE_URL belum dikonfigurasi. Salin backend/.env.example ke backend/.env."
             )
-        with psycopg.connect(
+        return psycopg.connect(
             self.database_url,
             row_factory=dict_row,
             connect_timeout=10,
             prepare_threshold=None,
-        ) as conn:
-            yield conn
+        )
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                if not self._conn.closed:
+                    self._conn.close()
+            finally:
+                self._conn = None
+
+    @contextmanager
+    def _connect(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
+        if not self._reuse_connection:
+            with self._open_connection() as conn:
+                yield conn
+            return
+
+        if self._conn is None or self._conn.closed:
+            self._conn = self._open_connection()
+        try:
+            yield self._conn
+            # Akhiri transaksi agar PgBouncer Transaction Pooler segera melepas slot backend
+            self._conn.commit()
+        except Exception:
+            try:
+                if self._conn is not None and not self._conn.closed:
+                    self._conn.rollback()
+            except Exception:
+                self.close()
+            raise
 
     def ping(self) -> bool:
         with self._connect() as conn:
@@ -279,8 +308,10 @@ class MarketRepository:
         Session Pooler (5432), maupun Direct Postgres (5432), dan otomatis terlepas
         saat blok selesai atau proses terhenti/crash.
         """
-        with self._connect() as conn:
-            with conn.cursor() as cur:
+        # Selalu gunakan koneksi khusus (terpisah dari self._conn saat reuse_connection=True)
+        # agar commit query data di dalam blok tidak melepas pg_try_advisory_xact_lock lebih awal.
+        with self._open_connection() as lock_conn:
+            with lock_conn.cursor() as cur:
                 cur.execute(
                     "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS locked",
                     (lock_key,),
@@ -290,7 +321,7 @@ class MarketRepository:
             try:
                 yield locked
             finally:
-                conn.rollback()
+                lock_conn.rollback()
 
     def aggregate_hourly_candles(
         self,
